@@ -5,4 +5,5 @@ public sealed record UserProfileResponse(
     string FullName,
     string Email,
     DateTime CreatedAtUtc,
-    DateTime UpdatedAtUtc);
+    DateTime UpdatedAtUtc,
+    DateTime? LastLoginAtUtc);

@@ -8,4 +8,6 @@ public interface IAuthService
     Task<AuthResponse> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default);
     Task<AuthResponse> RefreshAsync(RefreshTokenRequest request, CancellationToken cancellationToken = default);
     Task LogoutAsync(Guid userId, LogoutRequest request, CancellationToken cancellationToken = default);
+    Task<LogoutAllResponse> LogoutAllAsync(Guid userId, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<SessionResponse>> GetActiveSessionsAsync(Guid userId, CancellationToken cancellationToken = default);
 }

@@ -84,4 +84,32 @@ public sealed class AuthController(IAuthService authService) : ControllerBase
         await authService.LogoutAsync(userId, request, cancellationToken);
         return NoContent();
     }
+
+    /// <summary>
+    /// Revokes all active refresh tokens for the currently authenticated user.
+    /// </summary>
+    [HttpPost("logout-all")]
+    [Authorize]
+    [ProducesResponseType(typeof(LogoutAllResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<LogoutAllResponse>> LogoutAll(CancellationToken cancellationToken)
+    {
+        var userId = User.GetUserId();
+        var result = await authService.LogoutAllAsync(userId, cancellationToken);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Returns all active refresh token sessions for the currently authenticated user.
+    /// </summary>
+    [HttpGet("sessions")]
+    [Authorize]
+    [ProducesResponseType(typeof(IReadOnlyList<SessionResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<IReadOnlyList<SessionResponse>>> GetSessions(CancellationToken cancellationToken)
+    {
+        var userId = User.GetUserId();
+        var sessions = await authService.GetActiveSessionsAsync(userId, cancellationToken);
+        return Ok(sessions);
+    }
 }

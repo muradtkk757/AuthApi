@@ -42,6 +42,9 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
                 .HasColumnName("updated_at_utc")
                 .IsRequired();
 
+            entity.Property(u => u.LastLoginAtUtc)
+                .HasColumnName("last_login_at_utc");
+
             entity.HasIndex(u => u.Email)
                 .IsUnique()
                 .HasDatabaseName("ix_users_email");

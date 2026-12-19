@@ -49,6 +49,43 @@ public sealed class AuthApiTests(CustomWebApplicationFactory factory) : IClassFi
     }
 
     [Fact]
+    public async Task DocsEndpoints_OpenApiSwaggerAndScalar_ReturnOk()
+    {
+        var openApiResponse = await _client.GetAsync("/openapi/v1.json");
+        Assert.Equal(HttpStatusCode.OK, openApiResponse.StatusCode);
+        var openApiJson = await openApiResponse.Content.ReadAsStringAsync();
+        Assert.Contains("User Authentication API", openApiJson, StringComparison.Ordinal);
+        Assert.Contains("Bearer", openApiJson, StringComparison.Ordinal);
+
+        using var doc = JsonDocument.Parse(openApiJson);
+        var paths = doc.RootElement.GetProperty("paths");
+
+        AssertHasBearerSecurity(paths, "/api/users", "get");
+        AssertHasBearerSecurity(paths, "/api/users/{id}", "get");
+        AssertHasBearerSecurity(paths, "/api/users/me", "get");
+        AssertHasBearerSecurity(paths, "/api/users/me", "patch");
+        AssertHasBearerSecurity(paths, "/api/users/me", "delete");
+        AssertHasBearerSecurity(paths, "/api/users/me/password", "put");
+        AssertHasBearerSecurity(paths, "/api/auth/logout", "post");
+        AssertHasBearerSecurity(paths, "/api/auth/logout-all", "post");
+        AssertHasBearerSecurity(paths, "/api/auth/sessions", "get");
+        Assert.False(paths.GetProperty("/api/auth/register").GetProperty("post").TryGetProperty("security", out _));
+        Assert.False(paths.GetProperty("/api/auth/login").GetProperty("post").TryGetProperty("security", out _));
+
+        var swaggerResponse = await _client.GetAsync("/swagger/index.html");
+        Assert.Equal(HttpStatusCode.OK, swaggerResponse.StatusCode);
+
+        var scalarResponse = await _client.GetAsync("/scalar/v1");
+        Assert.Equal(HttpStatusCode.OK, scalarResponse.StatusCode);
+    }
+
+    private static void AssertHasBearerSecurity(JsonElement paths, string path, string method)
+    {
+        var security = paths.GetProperty(path).GetProperty(method).GetProperty("security");
+        Assert.Contains(security.EnumerateArray(), req => req.TryGetProperty("Bearer", out _));
+    }
+
+    [Fact]
     public async Task Register_WithValidData_ReturnsCreatedWithTokensAndHashesPassword()
     {
         var rawPassword = "SuperSecretPassword1!";
@@ -303,5 +340,191 @@ public sealed class AuthApiTests(CustomWebApplicationFactory factory) : IClassFi
             RefreshToken = auth.RefreshToken
         });
         Assert.Equal(HttpStatusCode.Unauthorized, refreshAfterLogoutResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task GetUsers_ReturnsPaginatedAndFilteredRegisteredUsers()
+    {
+        var unauthResponse = await _client.GetAsync("/api/users");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthResponse.StatusCode);
+
+        var marker = Guid.NewGuid().ToString("N")[..8];
+        var alice = await RegisterUserAsync(fullName: $"Alice {marker}", email: $"alice.{marker}@example.com");
+        await RegisterUserAsync(fullName: $"Bob {marker}", email: $"bob.{marker}@example.com");
+
+        using var badPageRequest = new HttpRequestMessage(HttpMethod.Get, "/api/users?page=0&pageSize=10");
+        badPageRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", alice.AccessToken);
+        var badPageResponse = await _client.SendAsync(badPageRequest);
+        Assert.Equal(HttpStatusCode.BadRequest, badPageResponse.StatusCode);
+
+        using var listRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/users?search={marker}&page=1&pageSize=1");
+        listRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", alice.AccessToken);
+        var listResponse = await _client.SendAsync(listRequest);
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+
+        var rawJson = await listResponse.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("passwordHash", rawJson, StringComparison.OrdinalIgnoreCase);
+
+        var paged = JsonSerializer.Deserialize<PagedUsersResponse>(rawJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.NotNull(paged);
+        Assert.Equal(2, paged.TotalCount);
+        Assert.Equal(2, paged.TotalPages);
+        Assert.Single(paged.Items);
+        Assert.NotNull(paged.Items[0].LastLoginAtUtc);
+    }
+
+    [Fact]
+    public async Task GetUserById_ReturnsUser_AndMissingReturnsNotFound()
+    {
+        var auth = await RegisterUserAsync(fullName: "Directory User");
+
+        using var getRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/users/{auth.User.Id}");
+        getRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        var getResponse = await _client.SendAsync(getRequest);
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+
+        var profile = await getResponse.Content.ReadFromJsonAsync<UserProfileResponse>();
+        Assert.NotNull(profile);
+        Assert.Equal(auth.User.Email, profile.Email);
+
+        using var missingRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/users/{Guid.NewGuid()}");
+        missingRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        var missingResponse = await _client.SendAsync(missingRequest);
+        Assert.Equal(HttpStatusCode.NotFound, missingResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task ChangePassword_UpdatesPasswordAndRevokesExistingSessions()
+    {
+        const string oldPassword = "OldPassword123!";
+        const string newPassword = "NewPassword456!";
+        var auth = await RegisterUserAsync(password: oldPassword);
+
+        // Wrong current password -> 401
+        using var wrongRequest = new HttpRequestMessage(HttpMethod.Put, "/api/users/me/password")
+        {
+            Content = JsonContent.Create(new ChangePasswordRequest
+            {
+                CurrentPassword = "WrongPassword!",
+                NewPassword = newPassword
+            })
+        };
+        wrongRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(wrongRequest)).StatusCode);
+
+        // Same password -> 400
+        using var sameRequest = new HttpRequestMessage(HttpMethod.Put, "/api/users/me/password")
+        {
+            Content = JsonContent.Create(new ChangePasswordRequest
+            {
+                CurrentPassword = oldPassword,
+                NewPassword = oldPassword
+            })
+        };
+        sameRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        Assert.Equal(HttpStatusCode.BadRequest, (await _client.SendAsync(sameRequest)).StatusCode);
+
+        // Valid change -> 204
+        using var validRequest = new HttpRequestMessage(HttpMethod.Put, "/api/users/me/password")
+        {
+            Content = JsonContent.Create(new ChangePasswordRequest
+            {
+                CurrentPassword = oldPassword,
+                NewPassword = newPassword
+            })
+        };
+        validRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        Assert.Equal(HttpStatusCode.NoContent, (await _client.SendAsync(validRequest)).StatusCode);
+
+        // Old refresh token revoked -> 401
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await _client.PostAsJsonAsync("/api/auth/refresh", new RefreshTokenRequest { RefreshToken = auth.RefreshToken })).StatusCode);
+
+        // Old password fails login -> 401
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await _client.PostAsJsonAsync("/api/auth/login", new LoginRequest { Email = auth.User.Email, Password = oldPassword })).StatusCode);
+
+        // New password succeeds -> 200
+        Assert.Equal(HttpStatusCode.OK,
+            (await _client.PostAsJsonAsync("/api/auth/login", new LoginRequest { Email = auth.User.Email, Password = newPassword })).StatusCode);
+    }
+
+    [Fact]
+    public async Task GetSessions_AndLogoutAll_RevokesAllActiveRefreshTokens()
+    {
+        const string password = "StrongPassword123!";
+        var firstAuth = await RegisterUserAsync(password: password);
+        var loginResponse = await _client.PostAsJsonAsync("/api/auth/login", new LoginRequest
+        {
+            Email = firstAuth.User.Email,
+            Password = password
+        });
+        Assert.Equal(HttpStatusCode.OK, loginResponse.StatusCode);
+        var secondAuth = await loginResponse.Content.ReadFromJsonAsync<AuthResponse>();
+        Assert.NotNull(secondAuth);
+
+        // Check active sessions count == 2
+        using var sessionsRequest = new HttpRequestMessage(HttpMethod.Get, "/api/auth/sessions");
+        sessionsRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secondAuth.AccessToken);
+        var sessionsResponse = await _client.SendAsync(sessionsRequest);
+        Assert.Equal(HttpStatusCode.OK, sessionsResponse.StatusCode);
+        var sessions = await sessionsResponse.Content.ReadFromJsonAsync<List<SessionResponse>>();
+        Assert.NotNull(sessions);
+        Assert.Equal(2, sessions.Count);
+
+        // Logout all -> revokes 2
+        using var logoutAllRequest = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout-all");
+        logoutAllRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secondAuth.AccessToken);
+        var logoutAllResponse = await _client.SendAsync(logoutAllRequest);
+        Assert.Equal(HttpStatusCode.OK, logoutAllResponse.StatusCode);
+        var logoutResult = await logoutAllResponse.Content.ReadFromJsonAsync<LogoutAllResponse>();
+        Assert.NotNull(logoutResult);
+        Assert.Equal(2, logoutResult.RevokedSessionsCount);
+
+        // Sessions now empty
+        using var emptySessionsRequest = new HttpRequestMessage(HttpMethod.Get, "/api/auth/sessions");
+        emptySessionsRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secondAuth.AccessToken);
+        var emptySessions = await (await _client.SendAsync(emptySessionsRequest)).Content.ReadFromJsonAsync<List<SessionResponse>>();
+        Assert.NotNull(emptySessions);
+        Assert.Empty(emptySessions);
+
+        // Both refresh tokens fail
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await _client.PostAsJsonAsync("/api/auth/refresh", new RefreshTokenRequest { RefreshToken = firstAuth.RefreshToken })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await _client.PostAsJsonAsync("/api/auth/refresh", new RefreshTokenRequest { RefreshToken = secondAuth.RefreshToken })).StatusCode);
+    }
+
+    [Fact]
+    public async Task DeleteMe_WithValidPassword_DeletesAccountAndPreventsLogin()
+    {
+        const string password = "StrongPassword123!";
+        var auth = await RegisterUserAsync(password: password);
+        var observer = await RegisterUserAsync();
+
+        // Wrong password -> 401
+        using var wrongDeleteRequest = new HttpRequestMessage(HttpMethod.Delete, "/api/users/me")
+        {
+            Content = JsonContent.Create(new DeleteAccountRequest { Password = "WrongPassword!" })
+        };
+        wrongDeleteRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(wrongDeleteRequest)).StatusCode);
+
+        // Valid password -> 204
+        using var deleteRequest = new HttpRequestMessage(HttpMethod.Delete, "/api/users/me")
+        {
+            Content = JsonContent.Create(new DeleteAccountRequest { Password = password })
+        };
+        deleteRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+        Assert.Equal(HttpStatusCode.NoContent, (await _client.SendAsync(deleteRequest)).StatusCode);
+
+        // Subsequent login -> 401
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await _client.PostAsJsonAsync("/api/auth/login", new LoginRequest { Email = auth.User.Email, Password = password })).StatusCode);
+
+        // Lookup by ID -> 404
+        using var lookupRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/users/{auth.User.Id}");
+        lookupRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", observer.AccessToken);
+        Assert.Equal(HttpStatusCode.NotFound, (await _client.SendAsync(lookupRequest)).StatusCode);
     }
 }

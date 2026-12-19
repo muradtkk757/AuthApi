@@ -6,6 +6,7 @@ using AuthApi.Middleware;
 using AuthApi.Options;
 using AuthApi.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -148,6 +149,24 @@ builder.Services.AddOpenApi(options =>
             BearerFormat = "JWT",
             Description = "Enter a valid JWT access token."
         };
+
+        return Task.CompletedTask;
+    });
+
+    options.AddOperationTransformer((operation, context, _) =>
+    {
+        var metadata = context.Description.ActionDescriptor.EndpointMetadata;
+        var requiresAuth = metadata.OfType<IAuthorizeData>().Any()
+            && !metadata.OfType<IAllowAnonymous>().Any();
+
+        if (requiresAuth)
+        {
+            operation.Security ??= [];
+            operation.Security.Add(new OpenApiSecurityRequirement
+            {
+                [new OpenApiSecuritySchemeReference("Bearer", context.Document)] = []
+            });
+        }
 
         return Task.CompletedTask;
     });

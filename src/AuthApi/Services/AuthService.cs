@@ -37,7 +37,8 @@ public sealed class AuthService(
             Email = normalizedEmail,
             PasswordHash = passwordHasher.Hash(request.Password),
             CreatedAtUtc = now,
-            UpdatedAtUtc = now
+            UpdatedAtUtc = now,
+            LastLoginAtUtc = now
         };
 
         var (accessToken, accessExpiresAtUtc) = tokenService.GenerateAccessToken(user);
@@ -83,6 +84,9 @@ public sealed class AuthService(
             throw new UnauthorizedException("Invalid email or password.");
         }
 
+        var now = DateTime.UtcNow;
+        user.LastLoginAtUtc = now;
+
         var (accessToken, accessExpiresAtUtc) = tokenService.GenerateAccessToken(user);
         var (rawRefreshToken, refreshTokenHash, refreshExpiresAtUtc) = tokenService.GenerateRefreshToken();
 
@@ -92,7 +96,7 @@ public sealed class AuthService(
             UserId = user.Id,
             TokenHash = refreshTokenHash,
             ExpiresAtUtc = refreshExpiresAtUtc,
-            CreatedAtUtc = DateTime.UtcNow
+            CreatedAtUtc = now
         });
 
         await dbContext.SaveChangesAsync(cancellationToken);
@@ -190,6 +194,45 @@ public sealed class AuthService(
             await dbContext.SaveChangesAsync(cancellationToken);
             logger.LogInformation("User {UserId} logged out and revoked refresh token", userId);
         }
+    }
+
+    public async Task<LogoutAllResponse> LogoutAllAsync(
+        Guid userId,
+        CancellationToken cancellationToken = default)
+    {
+        var now = DateTime.UtcNow;
+
+        var activeTokens = await dbContext.RefreshTokens
+            .Where(t => t.UserId == userId && t.RevokedAtUtc == null && t.ExpiresAtUtc > now)
+            .ToListAsync(cancellationToken);
+
+        foreach (var token in activeTokens)
+        {
+            token.RevokedAtUtc = now;
+        }
+
+        if (activeTokens.Count > 0)
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+
+        logger.LogInformation("User {UserId} logged out from all sessions ({Count} revoked)", userId, activeTokens.Count);
+
+        return new LogoutAllResponse(activeTokens.Count);
+    }
+
+    public async Task<IReadOnlyList<SessionResponse>> GetActiveSessionsAsync(
+        Guid userId,
+        CancellationToken cancellationToken = default)
+    {
+        var now = DateTime.UtcNow;
+
+        return await dbContext.RefreshTokens
+            .AsNoTracking()
+            .Where(t => t.UserId == userId && t.RevokedAtUtc == null && t.ExpiresAtUtc > now)
+            .OrderByDescending(t => t.CreatedAtUtc)
+            .Select(t => new SessionResponse(t.Id, t.CreatedAtUtc, t.ExpiresAtUtc, true))
+            .ToListAsync(cancellationToken);
     }
 
     private static string NormalizeEmail(string email) =>
